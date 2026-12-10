@@ -27,7 +27,7 @@ deepseek-ocr-dsq-models = { path = "../dsq-models" }
 default = []
 memlog = ["deepseek-ocr-core/memlog"]
 flash-attn = ["candle-flash-attn"]
-metal = []
+metal = ["deepseek-ocr-core/metal"]
 accelerate = []
 cuda = []
 mkl = []

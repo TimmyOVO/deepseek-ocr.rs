@@ -37,7 +37,7 @@ pub struct Args {
     /// Maximum generated tokens per image.
     #[arg(long)]
     max_new_tokens: Option<std::num::NonZeroUsize>,
-    /// Print setup and recognition times to stderr; stdout remains JSON Lines.
+    /// Print timings and the loaded model's device and dtype to stderr; stdout remains JSON Lines.
     #[arg(long)]
     stats: bool,
 }
@@ -146,11 +146,13 @@ pub fn run(args: Args) -> Result<()> {
     if args.stats {
         let total = start.elapsed();
         eprintln!(
-            "images={} setup={:.3}s recognition={:.3}s total={:.3}s",
+            "images={} setup={:.3}s recognition={:.3}s total={:.3}s device={:?} dtype={:?}",
             args.images.len(),
             setup.as_secs_f64(),
             (total - setup).as_secs_f64(),
-            total.as_secs_f64()
+            total.as_secs_f64(),
+            engine.model.device().location(),
+            engine.model.dtype(),
         );
     }
     Ok(())

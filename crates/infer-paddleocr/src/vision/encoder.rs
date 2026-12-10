@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use candle_core::{DType, Device, Module, Tensor, shape::D};
-use candle_nn::{Linear, VarBuilder, ops::softmax};
+use candle_nn::{Linear, VarBuilder};
 use deepseek_ocr_core::tensor::gather_token_embeddings;
 
 use super::SiglipImagePatches;
@@ -702,20 +702,11 @@ impl SiglipAttention {
             .contiguous()?
             .reshape((batch * self.num_heads, seq_len, self.head_dim))?;
 
-        let scale = (self.head_dim as f64).sqrt() as f32;
         let q = q.to_dtype(self.compute_dtype)?;
         let k = k.to_dtype(self.compute_dtype)?;
         let v = v.to_dtype(self.compute_dtype)?;
 
-        let kt = k.transpose(1, 2)?;
-        let scaling = Tensor::full(scale, (), q.device())?.to_dtype(q.dtype())?;
-        let context = if q.device().is_cpu() && seq_len != 0 {
-            attention::cpu_attention(&q, &kt, &v, &scaling, attention::SCORE_BUDGET_BYTES)?
-        } else {
-            let scores = q.matmul(&kt)?.broadcast_div(&scaling)?;
-            let probs = softmax(&scores, D::Minus1).context("attention softmax failed")?;
-            probs.matmul(&v)?
-        };
+        let context = attention::vision_attention(&q, &k, &v)?;
         let context = context.reshape((batch, self.num_heads, seq_len, self.head_dim))?;
         let context = context
             .transpose(1, 2)?

@@ -1,5 +1,9 @@
 # 文档维护记录
 
+## 2026-12-10：增加 Apple M2 实测
+
+在性能章新增 [Apple M2 复测](zh/03_performance/02.md) 和三张合成中文图。区分准备、逐图耗时、峰值 RSS 和 macOS 内存 footprint，给出使用固定官方权重的 CLI、Metal 数值回归和回环 HTTP 请求命令。站点检查命令：在 `docs/` 运行 `npm run docs:build && npm run docs:check`。
+
 ## 2026-12-09：建立中文使用手册
 
 参考 `deepseek-code-docs` 的首页、按任务导航和本地预览方式，新增快速入门、命令行与 HTTP 接口、性能与诊断三章。命令使用仓库附带的合成图片，不包含用户文档、模型权重或推理日志。
