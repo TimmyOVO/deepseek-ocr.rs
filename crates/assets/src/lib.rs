@@ -35,6 +35,8 @@ pub struct ModelAsset {
     pub kind: ModelKind,
     pub repo_id: &'static str,
     pub config: &'static str,
+    /// Additional metadata read by the native loader next to `config.json`.
+    pub config_sidecars: &'static [&'static str],
     pub tokenizer: &'static str,
     pub weights: &'static str,
     /// Optional auxiliary preprocessor config shipped alongside the main model
@@ -56,6 +58,7 @@ pub const MODEL_ASSETS: &[ModelAsset] = &[
         kind: ModelKind::Deepseek,
         repo_id: DEFAULT_REPO_ID,
         config: "config.json",
+        config_sidecars: &[],
         tokenizer: "tokenizer.json",
         weights: "model-00001-of-000001.safetensors",
         preprocessor: None,
@@ -65,6 +68,7 @@ pub const MODEL_ASSETS: &[ModelAsset] = &[
         kind: ModelKind::Deepseek,
         repo_id: "deepseek-ai/DeepSeek-OCR-2",
         config: "config.json",
+        config_sidecars: &[],
         tokenizer: "tokenizer.json",
         weights: "model-00001-of-000001.safetensors",
         preprocessor: None,
@@ -74,15 +78,27 @@ pub const MODEL_ASSETS: &[ModelAsset] = &[
         kind: ModelKind::PaddleOcrVl,
         repo_id: "PaddlePaddle/PaddleOCR-VL",
         config: "config.json",
+        config_sidecars: &[],
         tokenizer: "tokenizer.json",
         weights: "model.safetensors",
         preprocessor: None,
+    },
+    ModelAsset {
+        id: "paddleocr-vl-1.8",
+        kind: ModelKind::PaddleOcrVl,
+        repo_id: "PaddlePaddle/PaddleOCR-VL-1.8",
+        config: "config.json",
+        config_sidecars: &["generation_config.json"],
+        tokenizer: "tokenizer.json",
+        weights: "model.safetensors",
+        preprocessor: Some("preprocessor_config.json"),
     },
     ModelAsset {
         id: "dots-ocr",
         kind: ModelKind::DotsOcr,
         repo_id: "rednote-hilab/dots.ocr",
         config: "config.json",
+        config_sidecars: &[],
         tokenizer: "tokenizer.json",
         weights: "model.safetensors.index.json",
         preprocessor: Some("preprocessor_config.json"),
@@ -92,6 +108,7 @@ pub const MODEL_ASSETS: &[ModelAsset] = &[
         kind: ModelKind::GlmOcr,
         repo_id: "zai-org/GLM-OCR",
         config: "config.json",
+        config_sidecars: &[],
         tokenizer: "tokenizer.json",
         weights: "model.safetensors",
         preprocessor: Some("preprocessor_config.json"),
@@ -201,7 +218,11 @@ pub fn baseline_model_id(model_id: &str) -> String {
 
 pub fn ensure_model_config_for(model_id: &str, target: &Path) -> Result<PathBuf> {
     let profile = asset_profile(model_id)?;
-    ensure_remote_file(profile.repo_id, profile.config, target)
+    let config = ensure_remote_file(profile.repo_id, profile.config, target)?;
+    for name in profile.config_sidecars {
+        ensure_remote_file(profile.repo_id, name, &config.with_file_name(name))?;
+    }
+    Ok(config)
 }
 
 pub fn ensure_model_tokenizer_for(model_id: &str, target: &Path) -> Result<PathBuf> {

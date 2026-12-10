@@ -44,7 +44,8 @@ impl ErnieRotaryEmbedding {
             "expected 3 sections for multimodal rope, got {}",
             sections.len()
         );
-        let doubled_sections: Vec<usize> = sections.iter().map(|v| v * 2).collect();
+        // Both halves of rotate_half must select the same t/h/w coordinate.
+        let doubled_sections = sections.repeat(2);
         let total: usize = doubled_sections.iter().sum();
         ensure!(
             total == head_dim,

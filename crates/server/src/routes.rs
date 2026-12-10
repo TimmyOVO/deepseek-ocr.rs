@@ -8,7 +8,7 @@ use deepseek_ocr_core::ModelKind;
 
 use crate::{
     error::ApiError,
-    generation::{convert_messages, generate_async},
+    generation::{convert_model_messages, generate_async},
     models::{
         ChatChoice, ChatCompletionRequest, ChatCompletionResponse, ChatMessageResponse, ModelInfo,
         ModelsResponse, ResponseContent, ResponseOutput, ResponsesRequest, ResponsesResponse,
@@ -58,7 +58,12 @@ pub async fn responses_endpoint(
     req: Json<ResponsesRequest>,
 ) -> Result<Either<Json<ResponsesResponse>, BoxEventStream>, ApiError> {
     let (gen_inputs, active_model_id) = state.prepare_generation(&req.model)?;
-    let (prompt, images) = convert_messages(gen_inputs.kind, &req.input)?;
+    let (prompt, images) = convert_model_messages(
+        &active_model_id,
+        gen_inputs.kind,
+        &gen_inputs.template,
+        &req.input,
+    )?;
     if prompt_missing_image(&prompt) {
         let fallback = missing_image_markdown();
         if req.stream.unwrap_or(false) {
@@ -145,7 +150,12 @@ pub async fn chat_completions_endpoint(
     req: Json<ChatCompletionRequest>,
 ) -> Result<Either<Json<ChatCompletionResponse>, BoxEventStream>, ApiError> {
     let (gen_inputs, active_model_id) = state.prepare_generation(&req.model)?;
-    let (prompt, images) = convert_messages(gen_inputs.kind, &req.messages)?;
+    let (prompt, images) = convert_model_messages(
+        &active_model_id,
+        gen_inputs.kind,
+        &gen_inputs.template,
+        &req.messages,
+    )?;
     if prompt_missing_image(&prompt) {
         let fallback = missing_image_markdown();
         if req.stream.unwrap_or(false) {

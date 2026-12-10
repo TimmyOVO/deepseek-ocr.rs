@@ -53,6 +53,19 @@ fn ensure_default_model_entries(entries: &mut BTreeMap<String, ModelEntry>) {
             kind: ModelKind::PaddleOcrVl,
             ..ModelEntry::default()
         });
+    let paddle18 = &mut entries
+        .entry("paddleocr-vl-1.8".to_string())
+        .or_insert_with(|| ModelEntry {
+            kind: ModelKind::PaddleOcrVl,
+            ..ModelEntry::default()
+        })
+        .defaults
+        .inference;
+    // Let the processor's task-specific pixel budget determine the resolution.
+    paddle18.image_size.get_or_insert(0);
+    paddle18
+        .template
+        .get_or_insert_with(|| "paddleocr-vl-1.8".into());
     entries
         .entry("dots-ocr".to_string())
         .or_insert_with(|| ModelEntry {

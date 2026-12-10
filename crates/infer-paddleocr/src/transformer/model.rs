@@ -107,9 +107,52 @@ impl ErnieDecoder {
         inputs_embeds: Option<&Tensor>,
         attention_mask: Option<&Tensor>,
         position_ids: Option<&Tensor>,
-        mut cache: Option<&mut DynamicCache>,
+        cache: Option<&mut DynamicCache>,
         use_cache: bool,
     ) -> Result<DecoderOutput> {
+        let hidden = self.forward_layers(
+            input_ids,
+            inputs_embeds,
+            attention_mask,
+            position_ids,
+            cache,
+            use_cache,
+        )?;
+        self.project_output(&hidden)
+    }
+
+    /// Returns normalized hidden states and logits for the last position only.
+    /// As in `forward`, all input positions participate in attention and caching.
+    pub fn forward_last_logits(
+        &self,
+        input_ids: Option<&Tensor>,
+        inputs_embeds: Option<&Tensor>,
+        attention_mask: Option<&Tensor>,
+        position_ids: Option<&Tensor>,
+        cache: Option<&mut DynamicCache>,
+        use_cache: bool,
+    ) -> Result<DecoderOutput> {
+        let hidden = self.forward_layers(
+            input_ids,
+            inputs_embeds,
+            attention_mask,
+            position_ids,
+            cache,
+            use_cache,
+        )?;
+        let last = hidden.dim(1)?.checked_sub(1).context("empty sequence")?;
+        self.project_output(&hidden.narrow(1, last, 1)?.contiguous()?)
+    }
+
+    fn forward_layers(
+        &self,
+        input_ids: Option<&Tensor>,
+        inputs_embeds: Option<&Tensor>,
+        attention_mask: Option<&Tensor>,
+        position_ids: Option<&Tensor>,
+        mut cache: Option<&mut DynamicCache>,
+        use_cache: bool,
+    ) -> Result<Tensor> {
         ensure!(
             input_ids.is_some() ^ inputs_embeds.is_some(),
             "provide exactly one of input_ids or inputs_embeds"
@@ -192,7 +235,11 @@ impl ErnieDecoder {
             }
         }
 
-        let normed = rms_norm(&hidden, &self.weights.final_norm, self.cfg.rms_norm_eps)
+        Ok(hidden)
+    }
+
+    fn project_output(&self, hidden: &Tensor) -> Result<DecoderOutput> {
+        let normed = rms_norm(hidden, &self.weights.final_norm, self.cfg.rms_norm_eps)
             .context("final rms norm failed")?;
         let (batch, seq_len, hidden_size) = normed.shape().dims3()?;
         let flat = normed.reshape((batch * seq_len, hidden_size))?;

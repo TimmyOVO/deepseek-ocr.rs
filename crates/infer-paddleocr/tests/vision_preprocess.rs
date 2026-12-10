@@ -8,6 +8,31 @@ const DEFAULT_MIN_PIXELS: usize = 147_384;
 const DEFAULT_MAX_PIXELS: usize = 2_822_400;
 
 #[test]
+fn checkpoint_processor_matches_reference_grids() -> anyhow::Result<()> {
+    use deepseek_ocr_infer_paddleocr::{config::load_config, vision::preprocess_task_image};
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v1_8/config.json");
+    let vision = load_config(Some(&path))?.value.vision_config;
+    let cfg = SiglipPreprocessConfig::load(&path, &vision)?;
+    assert_eq!((cfg.min_pixels, cfg.max_pixels), (112_896, 1_003_520));
+    assert_eq!(
+        (vision.temporal_patch_size, cfg.temporal_patch_size),
+        (2, 1)
+    );
+    assert_eq!(smart_resize(350, 420, 28, 112896, 1003520)?, (336, 420)); // 12.5 -> 12
+    let image = DynamicImage::new_rgb8(392, 336);
+    for (spotting, cap, grid) in [
+        (false, 0, (1, 24, 28)),
+        (true, 0, (1, 48, 56)),
+        (true, 336, (1, 22, 24)),
+    ] {
+        let patches = preprocess_task_image(&image, &Device::Cpu, &cfg, spotting, cap)?;
+        assert_eq!(patches.grid_thw, grid);
+    }
+    Ok(())
+}
+
+#[test]
 fn resize_preserves_factor() {
     let factor = 28;
     let (h, w) = smart_resize(

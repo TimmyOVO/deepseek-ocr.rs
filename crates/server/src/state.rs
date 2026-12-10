@@ -38,6 +38,7 @@ pub struct AppState {
 #[derive(Clone)]
 pub struct GenerationInputs {
     pub kind: ModelKind,
+    pub template: String,
     pub model: SharedModel,
     pub tokenizer: Arc<Tokenizer>,
     pub vision: VisionSettings,
@@ -82,19 +83,19 @@ impl AppState {
         &self,
         model_id: &str,
     ) -> Result<(VisionSettings, DecodeParameters), ApiError> {
+        let effective = self.effective_settings(model_id)?;
+        Ok((effective.to_vision_settings(), effective.decode))
+    }
+
+    fn effective_settings(&self, model_id: &str) -> Result<InferenceSettings, ApiError> {
         let base_config = self.manager.config.as_ref();
-        let effective = base_config
+        base_config
             .effective_inference_for_model(
                 model_id,
                 &self.base_inference,
                 &self.inference_overrides,
             )
-            .map_err(|err| ApiError::BadRequest(err.to_string()))?;
-
-        let decode = effective.decode.clone();
-        let vision = effective.to_vision_settings();
-
-        Ok((vision, decode))
+            .map_err(|err| ApiError::BadRequest(err.to_string()))
     }
 
     pub fn prepare_generation(
@@ -104,13 +105,14 @@ impl AppState {
         self.validate_model(requested_model)?;
         let (shared_model, tokenizer, model_id, kind) =
             self.ensure_model_loaded(requested_model)?;
-        let (vision, defaults) = self.per_model_inference_settings(requested_model)?;
+        let settings = self.effective_settings(requested_model)?;
         let inputs = GenerationInputs {
             kind,
             model: shared_model,
             tokenizer,
-            vision,
-            defaults,
+            vision: settings.to_vision_settings(),
+            defaults: settings.decode,
+            template: settings.template,
         };
         Ok((inputs, model_id))
     }

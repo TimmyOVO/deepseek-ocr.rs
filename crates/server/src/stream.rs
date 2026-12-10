@@ -198,8 +198,12 @@ impl StreamControllerInner {
         if tokens.is_empty() {
             return None;
         }
+        let model = match &self.kind {
+            StreamKind::Chat { model, .. } | StreamKind::Responses { model, .. } => model,
+        };
+        // Keep PaddleOCR-VL-1.8's location delimiters in streamed text too.
         self.tokenizer
-            .decode(&tokens, true)
+            .decode(&tokens, model != "paddleocr-vl-1.8")
             .ok()
             .filter(|s| !s.is_empty())
     }

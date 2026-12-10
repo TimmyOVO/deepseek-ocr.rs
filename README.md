@@ -56,7 +56,7 @@ The original DeepSeek-OCR ships as a Python + Transformers stack—powerful, but
 
 ## Model Matrix 📦
 
-The workspace exposes three base model IDs plus DSQ-quantized variants for DeepSeek‑OCR, PaddleOCR‑VL, and DotsOCR:
+Select a checkpoint by ID. Existing `paddleocr-vl` installs do not switch to 1.8 automatically:
 
 | Model ID | Base Model | Precision | Suggested Use Case |
 | --- | --- | --- | --- |
@@ -65,6 +65,7 @@ The workspace exposes three base model IDs plus DSQ-quantized variants for DeepS
 | `deepseek-ocr-q6k` | `deepseek-ocr` | `Q6_K` | Day‑to‑day balance of quality and size on mid‑range GPUs. |
 | `deepseek-ocr-q8k` | `deepseek-ocr` | `Q8_0` | Stay close to full‑precision quality with manageable memory savings. |
 | `paddleocr-vl` | `paddleocr-vl` | FP16 (select via `--dtype`) | Default choice for lighter hardware; 0.9B Ernie + SigLIP tower with strong doc/table OCR and low latency. |
+| `paddleocr-vl-1.8` | `PaddlePaddle/PaddleOCR-VL-1.8` | ~1.92 GB BF16 weights on disk; runtime memory varies | Text, table, formula, chart, spotting and seal recognition on region crops. Do not reuse older DSQ snapshots. |
 | `paddleocr-vl-q4k` | `paddleocr-vl` | `Q4_K` | Heavily compressed doc/table deployments with aggressive memory budgets. |
 | `paddleocr-vl-q6k` | `paddleocr-vl` | `Q6_K` | Common engineering setups; blends accuracy and footprint. |
 | `paddleocr-vl-q8k` | `paddleocr-vl` | `Q8_0` | Accuracy‑leaning deployments that still want a smaller footprint than FP16. |
@@ -161,6 +162,30 @@ Single-request Rust CLI (Accelerate backend on macOS) compared with the referenc
 | Vision – Prepare Inputs (`vision.prepare_inputs`) | 62.524         | 62.524       | 45.438       | 0.73x      |
 
 ## Command-Line Interface 🖥️
+
+### PaddleOCR-VL-1.8: recognise multiple crops with one model load
+
+```bash
+cargo build --release --locked -p deepseek-ocr-cli -p deepseek-ocr-server
+./target/release/deepseek-ocr-cli paddle18-fast --device cpu --task ocr --stats region1.png region2.png
+./target/release/deepseek-ocr-server --model paddleocr-vl-1.8 --device cpu --host 127.0.0.1 --port 8000
+```
+
+`paddle18-fast` processes independent images in order, reusing the weights and tokenizer, not the previous image's context. It uses a per-image KV cache and projects only the last prompt position to vocabulary scores. Stdout contains one JSON object per image (`image`, `text`, `prompt_tokens`, `response_tokens`); `--stats` writes timings to stderr. Choose `--task ocr|table|formula|chart|spotting|seal`. The default uses the processor's pixel budget; lowering `--image-size` can save time and memory at the cost of small-text accuracy. A low `--max-new-tokens` may truncate output.
+
+To run offline, pass `--model-dir /path/to/PaddleOCR-VL-1.8` with the official `config.json`, `preprocessor_config.json`, `generation_config.json`, `tokenizer.json`, and `model.safetensors`. This is the [1.8 region recogniser](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.8), not PDF rasterisation or the PP-DocLayoutV4 layout detection pipeline.
+
+**CPU measurement.** Ryzen 7 8745H, six Rayon threads, two 336×84 text crops, official 1.8 weights, default pixel budget, greedy decoding capped at 20 new tokens per crop. With the file cache warm, each fresh process loaded the model once. Wall time includes loading; peak RSS is per process (GNU time).
+
+| Same 1.8 weights | Wall time, two crops | Peak RSS |
+|---|---:|---:|
+| FP32 reference: whole-file mapping, previous vision GELU | 14.12 s | 5.50 GiB |
+| FP32: per-tensor mapping, native GELU | 12.56 s | 4.06 GiB |
+| FP16: `--dtype f16` | 16.00 s | 2.12 GiB |
+
+FP32 figures average two runs per variant; FP16 is a single run. All produced `HELLO 123` and `TOTAL 42`. Both FP32 variants already used last-position projection and chunked attention: this is not a comparison against an older checkpoint. On this CPU use FP32 for speed and FP16 to save memory; benchmark longer documents and other hardware separately.
+
+### General inference
 
 Build and run directly from the workspace:
 

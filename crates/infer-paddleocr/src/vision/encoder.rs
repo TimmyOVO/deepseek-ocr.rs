@@ -584,6 +584,8 @@ impl SiglipEncoderLayer {
     }
 }
 
+mod attention;
+
 struct SiglipAttention {
     q_proj: VisionLinear,
     k_proj: VisionLinear,
@@ -705,15 +707,16 @@ impl SiglipAttention {
         let k = k.to_dtype(self.compute_dtype)?;
         let v = v.to_dtype(self.compute_dtype)?;
 
-        let attn_scores = q.matmul(&k.transpose(1, 2)?)?;
-        let scaling =
-            Tensor::full(scale, (), attn_scores.device())?.to_dtype(attn_scores.dtype())?;
-        let attn_scores = attn_scores.broadcast_div(&scaling)?;
-        let attn_probs = softmax(&attn_scores, D::Minus1).context("attention softmax failed")?;
-        let context =
-            attn_probs
-                .matmul(&v)?
-                .reshape((batch, self.num_heads, seq_len, self.head_dim))?;
+        let kt = k.transpose(1, 2)?;
+        let scaling = Tensor::full(scale, (), q.device())?.to_dtype(q.dtype())?;
+        let context = if q.device().is_cpu() && seq_len != 0 {
+            attention::cpu_attention(&q, &kt, &v, &scaling, attention::SCORE_BUDGET_BYTES)?
+        } else {
+            let scores = q.matmul(&kt)?.broadcast_div(&scaling)?;
+            let probs = softmax(&scores, D::Minus1).context("attention softmax failed")?;
+            probs.matmul(&v)?
+        };
+        let context = context.reshape((batch, self.num_heads, seq_len, self.head_dim))?;
         let context = context
             .transpose(1, 2)?
             .contiguous()?
@@ -757,26 +760,10 @@ impl SiglipMlp {
     }
 
     fn forward(&self, input: &Tensor) -> Result<Tensor> {
-        let hidden = gelu_pytorch_tanh(&self.fc1.forward(input)?)?;
+        // Candle's gelu is the tanh approximation used by the vision MLP.
+        let hidden = self.fc1.forward(input)?.gelu()?;
         self.fc2.forward(&hidden)
     }
-}
-
-fn gelu_pytorch_tanh(input: &Tensor) -> Result<Tensor> {
-    const SQRT_2_OVER_PI: f32 = 0.797_884_6;
-    let device = input.device();
-    let dtype = input.dtype();
-    let shape = input.shape().clone();
-    let coeff = Tensor::full(SQRT_2_OVER_PI, shape.clone(), device)?.to_dtype(dtype)?;
-    let kappa = Tensor::full(0.044715f32, shape.clone(), device)?.to_dtype(dtype)?;
-    let x_cubed = input.mul(input)?.mul(input)?;
-    let inner = input.add(&x_cubed.mul(&kappa)?)?;
-    let tanh_arg = inner.mul(&coeff)?;
-    let tanh = tanh_arg.tanh()?;
-    let ones = Tensor::full(1f32, tanh.shape().clone(), device)?.to_dtype(dtype)?;
-    let halves = Tensor::full(0.5f32, tanh.shape().clone(), device)?.to_dtype(dtype)?;
-    let term = tanh.add(&ones)?.mul(&halves)?;
-    Ok(term.mul(input)?)
 }
 
 fn resize_positional_grid(

@@ -56,7 +56,7 @@ Rust 实现的 DeepSeek-OCR 推理栈，提供快速 CLI 与 OpenAI 兼容的 HT
 
 ## 模型矩阵 📦
 
-本仓库当前暴露 3 个基础模型 ID，以及 DeepSeek‑OCR / PaddleOCR‑VL 的 DSQ 量化变体：
+以下模型使用独立的 ID 选择权重；已有 `paddleocr-vl` 不会自动切换到 1.8：
 
 | Model ID | Base Model | Precision | 建议使用场景 |
 | --- | --- | --- | --- |
@@ -65,6 +65,7 @@ Rust 实现的 DeepSeek-OCR 推理栈，提供快速 CLI 与 OpenAI 兼容的 HT
 | `deepseek-ocr-q6k` | `deepseek-ocr` | `Q6_K` | 常规工程环境下的折中选择，在质量与体积之间取得平衡。 |
 | `deepseek-ocr-q8k` | `deepseek-ocr` | `Q8_0` | 希望尽量接近全精度质量，同时仍获得一定压缩收益。 |
 | `paddleocr-vl` | `paddleocr-vl` | FP16（通过 `--dtype` 选择实际精度） | 默认推荐的轻量后端：0.9B Ernie + SigLIP，在 CPU/16GB 笔电等硬件上也能流畅运行。 |
+| `paddleocr-vl-1.8` | `PaddlePaddle/PaddleOCR-VL-1.8` | BF16 权重，约 1.92 GB；磁盘大小不等于推理内存 | 文本、表格、公式、图表、文字定位和印章区域识别。不要复用旧版 DSQ。 |
 | `paddleocr-vl-q4k` | `paddleocr-vl` | `Q4_K` | 面向大规模、强压缩的文档/表格场景，对精度要求相对较低。 |
 | `paddleocr-vl-q6k` | `paddleocr-vl` | `Q6_K` | 通用推荐，适合绝大多数工程部署。 |
 | `paddleocr-vl-q8k` | `paddleocr-vl` | `Q8_0` | 更偏向准确率、仍比 FP16 更节省显存。 |
@@ -119,7 +120,7 @@ CLI 与 Server 共享同一份配置。首次启动会在系统配置目录生�
 | Windows | `%APPDATA%\deepseek-ocr\config.toml` | `%LOCALAPPDATA%\deepseek-ocr\models\<id>\…` |
 
 - 可通过 `--config /path/to/config.toml`（CLI/Server 通用）自定义路径；当文件不存在时会自动创建并写入默认内容。
-- 默认的 `config.toml` 已包含 `deepseek-ocr`（默认）、`paddleocr-vl` 与 `dots-ocr` 三个模型条目，可通过 `--model paddleocr-vl` / `--model dots-ocr`（或修改 `[models].active`）在后端之间即时切换；
+- 通过 `--model paddleocr-vl`、`--model paddleocr-vl-1.8` 等选项（或修改 `[models].active`）切换模型；
 - 需要自定义资源位置时，可在对应 `models.entries.<id>` 下设置 `config`/`tokenizer`/`weights`，或直接在运行时使用 `--model-config`、`--tokenizer`、`--weights` 覆盖。
 - `config.toml` 中的 `[models.entries."<id>"]` 节点允许为不同模型指定独立的 `config`、`tokenizer`、`weights` 路径；若留空则使用上表所示缓存目录并按需下载。
 - 参数覆盖顺序为：命令行参数 → `config.toml` → 内置默认值。HTTP API 请求体中的字段（例如 `max_tokens`）会在该次调用中继续覆盖前述设置。
@@ -167,6 +168,30 @@ port = 8000
 | Vision – Prepare Inputs (`vision.prepare_inputs`)| 62.524         | 62.524       | 45.438       | 0.73x      |
 
 ## 命令行工具 🖥️
+
+### PaddleOCR-VL-1.8：一次加载，顺序识别多张图
+
+```bash
+cargo build --release --locked -p deepseek-ocr-cli -p deepseek-ocr-server
+./target/release/deepseek-ocr-cli paddle18-fast --device cpu --task ocr --stats region1.png region2.png
+./target/release/deepseek-ocr-server --model paddleocr-vl-1.8 --device cpu --host 127.0.0.1 --port 8000
+```
+
+`paddle18-fast` 为每张图片单独生成结果，不把多张图拼进一个提示。权重和 tokenizer 只加载一次；每张图单独使用 KV 缓存，预填充只计算最后一个位置的词表分数。标准输出每行一个 JSON 对象，含 `image`、`text`、`prompt_tokens`、`response_tokens`；`--stats` 将耗时写到标准错误。
+
+可选 `--task ocr|table|formula|chart|spotting|seal`。默认遵循模型的像素预算；减小 `--image-size` 可节省大图的计算和内存，但可能漏掉小字。`--max-new-tokens` 太小会截断输出。离线使用时传 `--model-dir /path/to/PaddleOCR-VL-1.8`，目录内应有官方的 `config.json`、`preprocessor_config.json`、`generation_config.json`、`tokenizer.json` 和 `model.safetensors`。以上命令调用的是[官方 1.8 区域识别模型](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.8)，不包含 PDF 栅格化或 PP-DocLayoutV4 整页版面检测。
+
+**本机 CPU 实测。** Ryzen 7 8745H，`RAYON_NUM_THREADS=6`；两张 336×84 文字区域图，官方 1.8 权重，默认像素预算，贪心解码，每张最多 20 个新 token。文件缓存预热后，每次新起一个进程，两张图共用一次模型加载。总耗时包含加载；峰值 RSS 为 GNU time 测得的进程驻留内存，不是系统总用量。
+
+| 同一份 1.8 权重 | 两张图总耗时 | 峰值 RSS |
+|---|---:|---:|
+| FP32 对照：整文件映射、原视觉 GELU | 14.12 秒 | 5.50 GiB |
+| FP32：逐张量映射、原生 GELU | 12.56 秒 | 4.06 GiB |
+| FP16：`--dtype f16` | 16.00 秒 | 2.12 GiB |
+
+FP32 为各两轮的平均值，FP16 为单轮；三组均识别为 `HELLO 123` 和 `TOTAL 42`。两种 FP32 实现均已启用末位词表投影和分块注意力，不是 1.8 与旧模型对比。在这台机器上，优先速度选 `--dtype f32`，优先内存选 `--dtype f16`；长文档、其他 CPU 或 GPU 需要另测。
+
+### 通用推理
 
 直接运行：
 

@@ -9,6 +9,7 @@ use once_cell::sync::Lazy;
 pub enum SeparatorStyle {
     DeepSeek,
     DeepSeekV2,
+    PaddleOcrVl,
     Plain,
     Alignment,
 }
@@ -54,6 +55,7 @@ impl ConversationTemplate {
         match self.sep_style {
             SeparatorStyle::DeepSeek => self.render_deepseek(),
             SeparatorStyle::DeepSeekV2 => self.render_deepseek_v2(),
+            SeparatorStyle::PaddleOcrVl => self.render_paddleocr_vl(),
             SeparatorStyle::Plain => self.render_plain(),
             SeparatorStyle::Alignment => self.render_alignment(),
         }
@@ -106,6 +108,28 @@ impl ConversationTemplate {
                 } else {
                     buffer.push_str(content);
                     buffer.push_str(seps[1]);
+                }
+            }
+        }
+        buffer
+    }
+
+    fn render_paddleocr_vl(&self) -> String {
+        let mut buffer = String::from("<|begin_of_sentence|>");
+        if !self.system_message.is_empty() {
+            buffer.push_str(&self.system_message);
+            buffer.push('\n');
+        }
+        for (role, message) in &self.messages {
+            if role == &self.roles.0 {
+                buffer.push_str("User: ");
+                buffer.push_str(message.as_deref().unwrap_or_default());
+                buffer.push('\n');
+            } else if role == &self.roles.1 {
+                buffer.push_str("Assistant:\n");
+                if let Some(text) = message {
+                    buffer.push_str(text);
+                    buffer.push_str("</s>");
                 }
             }
         }
@@ -167,6 +191,17 @@ static CONVERSATION_TEMPLATES: Lazy<RwLock<BTreeMap<String, ConversationTemplate
         map.insert("deepseekv2".into(), deepseek_v2_template());
         map.insert("plain".into(), plain_template());
         map.insert("alignment".into(), alignment_template());
+        map.insert(
+            "paddleocr-vl-1.8".into(),
+            ConversationTemplate {
+                name: "paddleocr-vl-1.8".into(),
+                roles: ("User".into(), "Assistant".into()),
+                sep_style: SeparatorStyle::PaddleOcrVl,
+                stop_str: vec!["</s>".into()],
+                stop_token_ids: vec![2],
+                ..Default::default()
+            },
+        );
         RwLock::new(map)
     });
 
