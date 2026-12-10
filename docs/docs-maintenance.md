@@ -1,5 +1,9 @@
 # 文档维护记录
 
+## 2026-12-10：补充 Metal 视觉编码优化方法
+
+在性能章增加[从分段计时到算子验证的方法](zh/03_performance/02.md#如何在-metal-上保留-fp32-并加速视觉编码)，列出两种 FP32 融合的触发条件、实现和数值回归入口。验证命令：`npm --prefix docs run docs:build && npm --prefix docs run docs:check`。
+
 ## 2026-12-10：补充 M2 视觉编码五轮热测
 
 在 [Apple M2 复测](zh/03_performance/02.md#五轮热测与真实文档对照) 中分开记录同步诊断与普通 release 的端到端延迟，补充 FP16 投影对照、两张公开文档裁片的来源和复现命令。
