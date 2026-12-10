@@ -2,7 +2,7 @@
 
 Rust implementation of the DeepSeek-OCR inference stack with a fast CLI and an OpenAI-compatible HTTP server. The workspace packages multiple OCR backends, prompt tooling, and a serving layer so you can build document understanding pipelines that run locally on CPU, Apple Metal, or (alpha) NVIDIA CUDA GPUs.
 
-> 中文文档请看 [README_CN.md](README_CN.md)。  
+> 中文：[项目概览](README_CN.md) · [使用手册：安装、CLI、HTTP 与 CPU 性能](docs/zh/index.md)。
 
 > Want ready-made binaries? Latest macOS (Metal-enabled) and Windows bundles live in the [build-binaries workflow artifacts](https://github.com/TimmyOVO/deepseek-ocr.rs/actions/workflows/build-binaries.yml). Grab them from the newest green run.
 
@@ -79,7 +79,7 @@ Select a checkpoint by ID. Existing `paddleocr-vl` installs do not switch to 1.8
 
 ### Prerequisites
 
-- Rust 1.78+ (edition 2024 support)
+- A recent stable Rust toolchain with edition 2024 support
 - Git
 - Optional: Apple Silicon running macOS 13+ for Metal acceleration
 - Optional: CUDA 12.2+ toolkit + driver for experimental NVIDIA GPU acceleration on Linux/Windows
@@ -89,7 +89,7 @@ Select a checkpoint by ID. Existing `paddleocr-vl` installs do not switch to 1.8
 ### Clone the Workspace
 
 ```bash
-git clone https://github.com/TimmyOVO/deepseek-ocr.rs.git
+git clone https://github.com/litongjava/deepseek-ocr.rs.git
 cd deepseek-ocr.rs
 cargo fetch
 ```

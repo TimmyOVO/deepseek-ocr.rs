@@ -2,7 +2,7 @@
 
 Rust 实现的 DeepSeek-OCR 推理栈，提供快速 CLI 与 OpenAI 兼容的 HTTP Server，统一打包多种 OCR 后端、视觉输入预处理、提示词工具与服务端能力，方便在本地 CPU、Apple Metal 或 NVIDIA CUDA GPU(alpha) 上构建文档理解工作流。
 
-> 英文文档请参见 [README.md](README.md)。  
+> [中文使用手册](docs/zh/index.md)：从源码构建、用示例图片验证 CLI 和 HTTP 服务、比较 PaddleOCR‑VL 1.8 的 CPU 耗时与内存。另见 [英文概览](README.md)。
 
 > 想直接下载可执行文件？访问 [Github Actions](https://github.com/TimmyOVO/deepseek-ocr.rs/actions/workflows/build-binaries.yml)，下载最新一次成功运行生成的 macOS（含 Metal）或 Windows 压缩包。
 
@@ -80,7 +80,7 @@ Rust 实现的 DeepSeek-OCR 推理栈，提供快速 CLI 与 OpenAI 兼容的 HT
 
 ### 环境要求
 
-- Rust 1.78+（支持 2024 Edition）
+- 近期稳定版 Rust 工具链（需支持 2024 Edition）
 - Git
 - 可选：macOS 13+ 的 Apple Silicon（用于 Metal）
 - 可选：Linux/Windows 的 NVIDIA GPU（需 CUDA 12.2+ 工具链与驱动，当前为alpha阶段）
@@ -90,7 +90,7 @@ Rust 实现的 DeepSeek-OCR 推理栈，提供快速 CLI 与 OpenAI 兼容的 HT
 ### 克隆仓库
 
 ```bash
-git clone https://github.com/TimmyOVO/deepseek-ocr.rs.git
+git clone https://github.com/litongjava/deepseek-ocr.rs.git
 cd deepseek-ocr.rs
 cargo fetch
 ```
