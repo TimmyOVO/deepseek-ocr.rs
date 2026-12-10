@@ -1,5 +1,11 @@
 # 文档维护记录
 
+## 2026-12-10：补充 M2 视觉编码五轮热测
+
+在 [Apple M2 复测](zh/03_performance/02.md#五轮热测与真实文档对照) 中分开记录同步诊断与普通 release 的端到端延迟，补充 FP16 投影对照、两张公开文档裁片的来源和复现命令。
+
+验证：`npm --prefix docs run docs:build && npm --prefix docs run docs:check` 通过，`pages=14 problems=0`。
+
 ## 2026-12-10：增加 Apple M2 实测
 
 在性能章新增 [Apple M2 复测](zh/03_performance/02.md) 和三张合成中文图。区分准备、逐图耗时、峰值 RSS 和 macOS 内存 footprint，给出使用固定官方权重的 CLI、Metal 数值回归和回环 HTTP 请求命令。站点检查命令：在 `docs/` 运行 `npm run docs:build && npm run docs:check`。

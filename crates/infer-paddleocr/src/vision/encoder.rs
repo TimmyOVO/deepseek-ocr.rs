@@ -586,6 +586,9 @@ impl SiglipEncoderLayer {
 
 mod attention;
 
+#[cfg(all(test, feature = "metal", target_os = "macos", target_arch = "aarch64"))]
+mod tests;
+
 struct SiglipAttention {
     q_proj: VisionLinear,
     k_proj: VisionLinear,
@@ -677,17 +680,7 @@ impl SiglipAttention {
             .transpose(1, 2)?;
 
         let (q, k) = if let Some((cos, sin)) = rope {
-            let cos = cos
-                .reshape((1, 1, seq_len, self.head_dim))?
-                .to_dtype(q.dtype())?
-                .expand((batch, self.num_heads, seq_len, self.head_dim))?;
-            let sin = sin
-                .reshape((1, 1, seq_len, self.head_dim))?
-                .to_dtype(q.dtype())?
-                .expand((batch, self.num_heads, seq_len, self.head_dim))?;
-            let q_rot = q.mul(&cos)?.add(&rotate_half_local(&q)?.mul(&sin)?)?;
-            let k_rot = k.mul(&cos)?.add(&rotate_half_local(&k)?.mul(&sin)?)?;
-            (q_rot, k_rot)
+            apply_vision_rotary(&q, &k, cos, sin)?
         } else {
             (q, k)
         };
@@ -932,6 +925,18 @@ impl PreciseLayerNorm {
             input.to_dtype(self.compute_dtype)?
         };
         let hidden = x.dim(D::Minus1)?;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if x.device().is_metal()
+            && x.dtype() == DType::F32
+            && x.is_contiguous()
+            && self.weight.is_contiguous()
+            && self.bias.is_contiguous()
+        {
+            return Ok(
+                candle_nn::ops::layer_norm(&x, &self.weight, &self.bias, self.eps as f32)?
+                    .to_dtype(dtype)?,
+            );
+        }
         let mean = (x.sum_keepdim(D::Minus1)? / hidden as f64)?;
         let centered = x.broadcast_sub(&mean)?;
         let var = (centered.sqr()?.sum_keepdim(D::Minus1)? / hidden as f64)?;
@@ -941,6 +946,32 @@ impl PreciseLayerNorm {
         let shifted = scaled.broadcast_add(&self.bias)?;
         Ok(shifted.to_dtype(dtype)?)
     }
+}
+
+fn apply_vision_rotary(
+    q: &Tensor,
+    k: &Tensor,
+    cos: &Tensor,
+    sin: &Tensor,
+) -> Result<(Tensor, Tensor)> {
+    let (batch, heads, seq, width) = q.dims4()?;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if q.device().is_metal() && q.dtype() == DType::F32 && width == 72 && seq >= 1024 {
+        // build_rotary duplicates the frequency table; the fused kernel takes one half.
+        let cos = cos.narrow(D::Minus1, 0, width / 2)?.contiguous()?;
+        let sin = sin.narrow(D::Minus1, 0, width / 2)?.contiguous()?;
+        let rotate = |x: &Tensor| candle_nn::rotary_emb::rope(&x.contiguous()?, &cos, &sin);
+        return Ok((rotate(q)?, rotate(k)?));
+    }
+    let expand = |x: &Tensor| {
+        x.reshape((1, 1, seq, width))?
+            .to_dtype(q.dtype())?
+            .expand((batch, heads, seq, width))
+    };
+    let (cos, sin) = (expand(cos)?, expand(sin)?);
+    let rotate =
+        |x: &Tensor| -> Result<Tensor> { Ok(x.mul(&cos)?.add(&rotate_half_local(x)?.mul(&sin)?)?) };
+    Ok((rotate(q)?, rotate(k)?))
 }
 
 fn rotate_half_local(tensor: &Tensor) -> Result<Tensor> {
