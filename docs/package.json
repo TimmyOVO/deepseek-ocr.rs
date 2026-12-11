@@ -1,0 +1,17 @@
+{
+  "name": "deepseek-ocr-rs-docs",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "docs:dev": "vitepress dev .",
+    "docs:build": "vitepress build .",
+    "docs:preview": "vitepress preview .",
+    "docs:check": "node scripts/check-links.mjs"
+  },
+  "devDependencies": {
+    "parse5": "7.3.0",
+    "vitepress": "1.6.4"
+  }
+}

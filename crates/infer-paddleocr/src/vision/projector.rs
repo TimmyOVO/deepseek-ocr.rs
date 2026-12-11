@@ -93,7 +93,7 @@ impl SiglipProjector {
             reshaped.to_dtype(self.pre_norm.compute_dtype())?
         };
         let merged = self.linear1.forward(&reshaped)?;
-        let activated = merged.gelu()?;
+        let activated = merged.gelu_erf()?;
         let projected = self
             .linear2
             .forward(&activated)?

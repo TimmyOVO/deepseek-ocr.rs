@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use candle_core::{DType, Device, Module, Tensor, shape::D};
-use candle_nn::{Linear, VarBuilder, ops::softmax};
+use candle_nn::{Linear, VarBuilder};
 use deepseek_ocr_core::tensor::gather_token_embeddings;
 
 use super::SiglipImagePatches;
@@ -584,6 +584,11 @@ impl SiglipEncoderLayer {
     }
 }
 
+mod attention;
+
+#[cfg(all(test, feature = "metal", target_os = "macos", target_arch = "aarch64"))]
+mod tests;
+
 struct SiglipAttention {
     q_proj: VisionLinear,
     k_proj: VisionLinear,
@@ -675,17 +680,7 @@ impl SiglipAttention {
             .transpose(1, 2)?;
 
         let (q, k) = if let Some((cos, sin)) = rope {
-            let cos = cos
-                .reshape((1, 1, seq_len, self.head_dim))?
-                .to_dtype(q.dtype())?
-                .expand((batch, self.num_heads, seq_len, self.head_dim))?;
-            let sin = sin
-                .reshape((1, 1, seq_len, self.head_dim))?
-                .to_dtype(q.dtype())?
-                .expand((batch, self.num_heads, seq_len, self.head_dim))?;
-            let q_rot = q.mul(&cos)?.add(&rotate_half_local(&q)?.mul(&sin)?)?;
-            let k_rot = k.mul(&cos)?.add(&rotate_half_local(&k)?.mul(&sin)?)?;
-            (q_rot, k_rot)
+            apply_vision_rotary(&q, &k, cos, sin)?
         } else {
             (q, k)
         };
@@ -700,20 +695,12 @@ impl SiglipAttention {
             .contiguous()?
             .reshape((batch * self.num_heads, seq_len, self.head_dim))?;
 
-        let scale = (self.head_dim as f64).sqrt() as f32;
         let q = q.to_dtype(self.compute_dtype)?;
         let k = k.to_dtype(self.compute_dtype)?;
         let v = v.to_dtype(self.compute_dtype)?;
 
-        let attn_scores = q.matmul(&k.transpose(1, 2)?)?;
-        let scaling =
-            Tensor::full(scale, (), attn_scores.device())?.to_dtype(attn_scores.dtype())?;
-        let attn_scores = attn_scores.broadcast_div(&scaling)?;
-        let attn_probs = softmax(&attn_scores, D::Minus1).context("attention softmax failed")?;
-        let context =
-            attn_probs
-                .matmul(&v)?
-                .reshape((batch, self.num_heads, seq_len, self.head_dim))?;
+        let context = attention::vision_attention(&q, &k, &v)?;
+        let context = context.reshape((batch, self.num_heads, seq_len, self.head_dim))?;
         let context = context
             .transpose(1, 2)?
             .contiguous()?
@@ -757,26 +744,10 @@ impl SiglipMlp {
     }
 
     fn forward(&self, input: &Tensor) -> Result<Tensor> {
-        let hidden = gelu_pytorch_tanh(&self.fc1.forward(input)?)?;
+        // Candle's gelu is the tanh approximation used by the vision MLP.
+        let hidden = self.fc1.forward(input)?.gelu()?;
         self.fc2.forward(&hidden)
     }
-}
-
-fn gelu_pytorch_tanh(input: &Tensor) -> Result<Tensor> {
-    const SQRT_2_OVER_PI: f32 = 0.797_884_6;
-    let device = input.device();
-    let dtype = input.dtype();
-    let shape = input.shape().clone();
-    let coeff = Tensor::full(SQRT_2_OVER_PI, shape.clone(), device)?.to_dtype(dtype)?;
-    let kappa = Tensor::full(0.044715f32, shape.clone(), device)?.to_dtype(dtype)?;
-    let x_cubed = input.mul(input)?.mul(input)?;
-    let inner = input.add(&x_cubed.mul(&kappa)?)?;
-    let tanh_arg = inner.mul(&coeff)?;
-    let tanh = tanh_arg.tanh()?;
-    let ones = Tensor::full(1f32, tanh.shape().clone(), device)?.to_dtype(dtype)?;
-    let halves = Tensor::full(0.5f32, tanh.shape().clone(), device)?.to_dtype(dtype)?;
-    let term = tanh.add(&ones)?.mul(&halves)?;
-    Ok(term.mul(input)?)
 }
 
 fn resize_positional_grid(
@@ -954,6 +925,18 @@ impl PreciseLayerNorm {
             input.to_dtype(self.compute_dtype)?
         };
         let hidden = x.dim(D::Minus1)?;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if x.device().is_metal()
+            && x.dtype() == DType::F32
+            && x.is_contiguous()
+            && self.weight.is_contiguous()
+            && self.bias.is_contiguous()
+        {
+            return Ok(
+                candle_nn::ops::layer_norm(&x, &self.weight, &self.bias, self.eps as f32)?
+                    .to_dtype(dtype)?,
+            );
+        }
         let mean = (x.sum_keepdim(D::Minus1)? / hidden as f64)?;
         let centered = x.broadcast_sub(&mean)?;
         let var = (centered.sqr()?.sum_keepdim(D::Minus1)? / hidden as f64)?;
@@ -963,6 +946,32 @@ impl PreciseLayerNorm {
         let shifted = scaled.broadcast_add(&self.bias)?;
         Ok(shifted.to_dtype(dtype)?)
     }
+}
+
+fn apply_vision_rotary(
+    q: &Tensor,
+    k: &Tensor,
+    cos: &Tensor,
+    sin: &Tensor,
+) -> Result<(Tensor, Tensor)> {
+    let (batch, heads, seq, width) = q.dims4()?;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if q.device().is_metal() && q.dtype() == DType::F32 && width == 72 && seq >= 1024 {
+        // build_rotary duplicates the frequency table; the fused kernel takes one half.
+        let cos = cos.narrow(D::Minus1, 0, width / 2)?.contiguous()?;
+        let sin = sin.narrow(D::Minus1, 0, width / 2)?.contiguous()?;
+        let rotate = |x: &Tensor| candle_nn::rotary_emb::rope(&x.contiguous()?, &cos, &sin);
+        return Ok((rotate(q)?, rotate(k)?));
+    }
+    let expand = |x: &Tensor| {
+        x.reshape((1, 1, seq, width))?
+            .to_dtype(q.dtype())?
+            .expand((batch, heads, seq, width))
+    };
+    let (cos, sin) = (expand(cos)?, expand(sin)?);
+    let rotate =
+        |x: &Tensor| -> Result<Tensor> { Ok(x.mul(&cos)?.add(&rotate_half_local(x)?.mul(&sin)?)?) };
+    Ok((rotate(q)?, rotate(k)?))
 }
 
 fn rotate_half_local(tensor: &Tensor) -> Result<Tensor> {

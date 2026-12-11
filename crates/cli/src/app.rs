@@ -2,6 +2,7 @@ use std::{
     cell::{Cell, RefCell},
     convert::TryFrom,
     io::{self, Write},
+    path::PathBuf,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -9,7 +10,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use deepseek_ocr_config::{AppConfig, ConfigOverrides, LocalFileSystem, prepare_model_paths};
 use deepseek_ocr_core::{
-    ModelKind, ModelLoadArgs,
+    ModelKind, ModelLoadArgs, OcrEngine,
     benchmark::Timer,
     inference::{DecodeOutcome, render_prompt},
     runtime::{default_dtype_for_device, prepare_device_and_dtype},
@@ -40,26 +41,17 @@ struct StreamProgress {
     delta: DeltaTracker,
 }
 
-pub fn run_inference(args: InferArgs) -> Result<()> {
-    let quiet = args.quiet;
-    let bench_enabled = args.bench || args.bench_output.is_some();
-    let bench_session = bench::maybe_start(bench_enabled, args.bench_output.clone())?;
+pub(crate) struct LoadedModel {
+    pub config: AppConfig,
+    pub model: Box<dyn OcrEngine>,
+    pub tokenizer: Tokenizer,
+    weights_path: PathBuf,
+    tokenizer_path: PathBuf,
+}
 
-    // When `cli-debug` is enabled, allow overriding the prompt with a baseline
-    // `prompt.json` (rendered_prompt). This must happen before we validate
-    // that a prompt is present.
-    let prompt_raw = if let Some(override_prompt) = debug::load_prompt_override(&args.debug)? {
-        override_prompt
-    } else {
-        load_prompt(&args)?
-    };
-
+pub(crate) fn load_engine(overrides: ConfigOverrides) -> Result<LoadedModel> {
     let fs = LocalFileSystem::new("deepseek-ocr");
-    let (mut app_config, descriptor) = AppConfig::load_or_init(&fs, args.model.config.as_deref())?;
-    let overrides = ConfigOverrides::from(&args);
-    app_config.apply_overrides(&overrides);
-    app_config.normalise(&fs)?;
-    let resources = app_config.active_model_resources(&fs)?;
+    let (app_config, descriptor, resources) = AppConfig::load_with_overrides(&fs, overrides)?;
 
     info!(
         "Using configuration {} (active model `{}`)",
@@ -131,6 +123,31 @@ pub fn run_inference(args: InferArgs) -> Result<()> {
         )
     })?;
 
+    Ok(LoadedModel {
+        config: app_config,
+        model,
+        tokenizer,
+        weights_path,
+        tokenizer_path,
+    })
+}
+
+pub fn run_inference(args: InferArgs) -> Result<()> {
+    let quiet = args.quiet;
+    let bench_enabled = args.bench || args.bench_output.is_some();
+    let bench_session = bench::maybe_start(bench_enabled, args.bench_output.clone())?;
+    let prompt_raw = if let Some(override_prompt) = debug::load_prompt_override(&args.debug)? {
+        override_prompt
+    } else {
+        load_prompt(&args)?
+    };
+    let LoadedModel {
+        config: app_config,
+        model,
+        tokenizer,
+        weights_path,
+        tokenizer_path,
+    } = load_engine(ConfigOverrides::from(&args))?;
     let prompt_user = prompt_raw.clone();
     let prompt_with_template = render_prompt(&app_config.inference.template, "", &prompt_raw)?;
     let image_slots = prompt_with_template.matches("<image>").count();
@@ -152,6 +169,8 @@ pub fn run_inference(args: InferArgs) -> Result<()> {
     let decode_params = app_config.inference.decode.clone();
 
     let tokenizer_for_stream = tokenizer.clone();
+    // 1.8 can emit special location delimiters as part of the answer.
+    let skip_special_tokens = app_config.models.active != "paddleocr-vl-1.8";
     let progress_state = Rc::new(RefCell::new(StreamProgress::default()));
     let stream_state = Rc::clone(&progress_state);
     let start_time_cell = Rc::new(Cell::new(None::<Instant>));
@@ -187,7 +206,7 @@ pub fn run_inference(args: InferArgs) -> Result<()> {
                 return;
             }
 
-            if let Ok(full_text) = tokenizer_for_stream.decode(&token_slice, true) {
+            if let Ok(full_text) = tokenizer_for_stream.decode(&token_slice, skip_special_tokens) {
                 let delta = state.delta.advance(&full_text, false);
                 if !delta.is_empty() {
                     delta_to_emit = Some(delta);
@@ -248,13 +267,13 @@ pub fn run_inference(args: InferArgs) -> Result<()> {
                 .iter()
                 .filter_map(|&id| u32::try_from(id).ok())
                 .collect::<Vec<_>>(),
-            true,
+            skip_special_tokens,
         )
         .unwrap_or_default();
 
     if debug::wants_output_json(&args.debug) {
-        let device_label = format!("{device:?}");
-        let dtype_label = format!("{dtype:?}");
+        let device_label = format!("{:?}", model.device());
+        let dtype_label = format!("{:?}", model.dtype());
         let image_paths: Vec<String> = args
             .images
             .iter()
@@ -263,7 +282,7 @@ pub fn run_inference(args: InferArgs) -> Result<()> {
         debug::write_output_json(
             &args.debug,
             debug::DebugOutput {
-                model_id: &resources.id,
+                model_id: &app_config.models.active,
                 weights_path: &weights_path,
                 tokenizer_path: &tokenizer_path,
                 device: &device_label,

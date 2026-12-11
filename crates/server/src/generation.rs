@@ -166,6 +166,68 @@ fn generate_blocking(
     })
 }
 
+pub fn convert_model_messages(
+    model_id: &str,
+    kind: ModelKind,
+    template: &str,
+    messages: &[ApiMessage],
+) -> Result<(String, Vec<DynamicImage>), ApiError> {
+    if model_id != "paddleocr-vl-1.8" {
+        return convert_messages(kind, messages);
+    }
+
+    // Like the other OCR endpoints, use only the latest user turn. The
+    // Paddle chat template places all images first, preserving their order.
+    let user = messages
+        .iter()
+        .rposition(|m| m.role.eq_ignore_ascii_case("user"))
+        .ok_or_else(|| {
+            ApiError::BadRequest("request must include at least one user message".into())
+        })?;
+    let mut system = Vec::new();
+    for message in messages[..user]
+        .iter()
+        .filter(|m| m.role.eq_ignore_ascii_case("system"))
+    {
+        match &message.content {
+            MessageContent::Text(text) => system.push(text.as_str()),
+            MessageContent::Parts(parts) => {
+                for part in parts {
+                    if let MessagePart::Text { text } | MessagePart::InputText { text } = part {
+                        system.push(text.as_str());
+                    }
+                }
+            }
+        }
+    }
+    let mut images = Vec::new();
+    let text = match &messages[user].content {
+        MessageContent::Text(text) => text.clone(),
+        MessageContent::Parts(parts) => {
+            let mut text = String::new();
+            for part in parts {
+                match part {
+                    MessagePart::ImageUrl { image_url } | MessagePart::InputImage { image_url } => {
+                        images.push(load_image(image_url)?)
+                    }
+                    MessagePart::Text { text: value } | MessagePart::InputText { text: value } => {
+                        text.push_str(value)
+                    }
+                }
+            }
+            "<image>".repeat(images.len()) + &text
+        }
+    };
+    if text.is_empty() {
+        return Err(ApiError::BadRequest(
+            "user content must include text or images".into(),
+        ));
+    }
+    let prompt = deepseek_ocr_core::render_prompt(template, &system.join("\n"), &text)
+        .map_err(|err| ApiError::Internal(err.to_string()))?;
+    Ok((prompt, images))
+}
+
 pub fn convert_messages(
     kind: ModelKind,
     messages: &[ApiMessage],

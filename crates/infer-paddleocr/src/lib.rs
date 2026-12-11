@@ -1,4 +1,5 @@
 pub mod config;
+mod cpu_weights;
 pub mod snapshot;
 pub mod transformer;
 pub mod vision;

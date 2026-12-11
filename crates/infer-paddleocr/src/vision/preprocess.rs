@@ -2,6 +2,8 @@ use anyhow::{Context, Result, anyhow};
 use candle_core::{Device, Tensor};
 use fast_image_resize as fir;
 use image::{DynamicImage, ImageBuffer, Rgb, RgbImage};
+use serde::Deserialize;
+use std::{fs::File, io::ErrorKind, path::Path};
 
 use crate::config::PaddleOcrVisionConfig;
 
@@ -10,7 +12,7 @@ pub const DEFAULT_MAX_PIXELS: usize = 2_822_400;
 pub const DEFAULT_IMAGE_MEAN: [f32; 3] = [0.5, 0.5, 0.5];
 pub const DEFAULT_IMAGE_STD: [f32; 3] = [0.5, 0.5, 0.5];
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct SiglipPreprocessConfig {
     pub patch_size: usize,
     pub merge_size: usize,
@@ -23,6 +25,37 @@ pub struct SiglipPreprocessConfig {
 }
 
 impl SiglipPreprocessConfig {
+    /// Older local installations may only contain the model config.
+    pub fn load(model_config: &Path, vision: &PaddleOcrVisionConfig) -> Result<Self> {
+        let path = model_config.with_file_name("preprocessor_config.json");
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Ok(Self::from_vision_config(vision));
+            }
+            Err(e) => return Err(e).with_context(|| format!("opening {}", path.display())),
+        };
+        let cfg: Self =
+            serde_json::from_reader(file).with_context(|| format!("parsing {}", path.display()))?;
+        anyhow::ensure!(
+            cfg.patch_size == vision.patch_size
+                && cfg.merge_size == vision.spatial_merge_size
+                && cfg.temporal_patch_size == 1
+                && cfg.patch_size > 0
+                && cfg.merge_size > 0,
+            "incompatible processor patch geometry in {}",
+            path.display()
+        );
+        anyhow::ensure!(
+            cfg.min_pixels > 0
+                && cfg.min_pixels <= cfg.max_pixels
+                && cfg.max_pixels <= u32::MAX as usize,
+            "invalid processor pixel budget in {}",
+            path.display()
+        );
+        Ok(cfg)
+    }
+
     pub fn from_vision_config(cfg: &PaddleOcrVisionConfig) -> Self {
         // The official PaddleOCR-VL processor keeps `temporal_patch_size = 1` for single
         // images even though the exported config reports `temporal_patch_size = 2`. Using
@@ -92,7 +125,31 @@ pub fn preprocess_image(
     device: &Device,
     config: &SiglipPreprocessConfig,
 ) -> Result<SiglipImagePatches> {
-    let rgb = image.to_rgb8();
+    preprocess_task_image(image, device, config, false, 0)
+}
+
+pub fn preprocess_task_image(
+    image: &DynamicImage,
+    device: &Device,
+    config: &SiglipPreprocessConfig,
+    spotting: bool,
+    image_size: u32,
+) -> Result<SiglipImagePatches> {
+    let mut rgb = image.to_rgb8();
+    let mut config = config.clone();
+    // 1.8 model-card recipe: spotting uses a larger token budget and boosts small crops.
+    if spotting && (config.min_pixels, config.max_pixels) == (112_896, 1_003_520) {
+        config.max_pixels = 2048 * 28 * 28;
+        if rgb.width() < 1500 && rgb.height() < 1500 {
+            rgb = resize_rgb_image(
+                &rgb,
+                rgb.width() * 2,
+                rgb.height() * 2,
+                fir::FilterType::Lanczos3,
+            )?;
+        }
+    }
+    let config = &config.with_max_image_size(image_size);
     let (orig_width, orig_height) = rgb.dimensions();
     let factor = (config.patch_size * config.merge_size) as u32;
     let (resized_height, resized_width) = smart_resize(
@@ -106,7 +163,12 @@ pub fn preprocess_image(
     let resized: RgbImage = if (orig_width, orig_height) == (resized_width, resized_height) {
         rgb
     } else {
-        resize_rgb_image(&rgb, resized_width, resized_height)?
+        resize_rgb_image(
+            &rgb,
+            resized_width,
+            resized_height,
+            fir::FilterType::CatmullRom,
+        )?
     };
 
     let normalized = normalise_rgb(&resized, config)?;
@@ -234,7 +296,12 @@ fn build_position_metadata(grid: (usize, usize, usize)) -> (Vec<i64>, Vec<i64>, 
     (position_ids, height_ids, width_ids)
 }
 
-fn resize_rgb_image(image: &RgbImage, width: u32, height: u32) -> Result<RgbImage> {
+fn resize_rgb_image(
+    image: &RgbImage,
+    width: u32,
+    height: u32,
+    filter: fir::FilterType,
+) -> Result<RgbImage> {
     if width == 0 || height == 0 {
         return Err(anyhow!("target dimensions must be positive"));
     }
@@ -247,8 +314,7 @@ fn resize_rgb_image(image: &RgbImage, width: u32, height: u32) -> Result<RgbImag
     )
     .context("failed to build fast_image_resize source image")?;
     let mut dst = fir::images::Image::new(width, height, fir::PixelType::U8x3);
-    let options = fir::ResizeOptions::new()
-        .resize_alg(fir::ResizeAlg::Convolution(fir::FilterType::CatmullRom));
+    let options = fir::ResizeOptions::new().resize_alg(fir::ResizeAlg::Convolution(filter));
     let mut resizer = fir::Resizer::new();
     resizer
         .resize(&src, &mut dst, &options)
@@ -269,17 +335,17 @@ pub fn smart_resize(
     let mut h = height.max(1) as f64;
     let mut w = width.max(1) as f64;
     if h < factor {
-        w = ((w * factor) / h).round();
+        w = ((w * factor) / h).round_ties_even();
         h = factor;
     }
     if w < factor {
-        h = ((h * factor) / w).round();
+        h = ((h * factor) / w).round_ties_even();
         w = factor;
     }
     let aspect = h.max(w) / h.min(w);
     anyhow::ensure!(aspect <= 200.0, "aspect ratio exceeds limit ({aspect})");
-    let mut h_bar = (h / factor).round() * factor;
-    let mut w_bar = (w / factor).round() * factor;
+    let mut h_bar = (h / factor).round_ties_even() * factor;
+    let mut w_bar = (w / factor).round_ties_even() * factor;
     let area = h_bar * w_bar;
     let max_pixels = max_pixels.max(1) as f64;
     let min_pixels = min_pixels.max(1) as f64;

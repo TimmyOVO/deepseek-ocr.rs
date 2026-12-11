@@ -8,6 +8,7 @@ use deepseek_ocr_config::{
 use crate::debug::DebugArgs;
 
 #[derive(Parser, Debug)]
+#[command(args_conflicts_with_subcommands = true)]
 #[command(author, version, about = "DeepSeek-OCR CLI", long_about = None)]
 pub struct Cli {
     #[command(flatten)]
@@ -20,6 +21,9 @@ pub struct Cli {
 #[derive(Subcommand, Debug)]
 pub enum CliCommand {
     Weights(WeightsArgs),
+    /// Recognise independent images with one resident PaddleOCR-VL-1.8 model (JSON Lines).
+    #[command(name = "paddle18-fast")]
+    Paddle18Fast(crate::paddle_fast::Args),
 }
 
 #[derive(ClapArgs, Debug)]

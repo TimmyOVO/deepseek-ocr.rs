@@ -11,3 +11,6 @@ deepseek-ocr-core = { workspace = true }
 deepseek-ocr-assets = { workspace = true }
 toml = "0.8"
 dirs = "5.0"
+
+[dev-dependencies]
+tempfile = "3.10"

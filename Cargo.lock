@@ -759,6 +759,7 @@ dependencies = [
  "deepseek-ocr-core",
  "dirs 5.0.1",
  "serde",
+ "tempfile",
  "toml",
 ]
 
@@ -921,6 +922,7 @@ dependencies = [
  "ndarray-npy",
  "rand 0.8.5",
  "safetensors 0.4.5",
+ "safetensors 0.7.0",
  "serde",
  "serde_json",
  "tokenizers",

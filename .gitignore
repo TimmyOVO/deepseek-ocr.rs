@@ -1,4 +1,5 @@
 .idea
+/.codegraph/
 *.iml
 target
 .DS_Store

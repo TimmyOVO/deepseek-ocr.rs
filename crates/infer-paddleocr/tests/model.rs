@@ -74,6 +74,7 @@ mod model_internal_tests {
         vocab.insert("User:".to_string(), 5);
         vocab.insert("end.".to_string(), 6);
         vocab.insert("</s>".to_string(), 7);
+        vocab.insert("<|begin_of_sentence|>".to_string(), 8);
         let model = WordLevel::builder()
             .vocab(vocab)
             .unk_token("[UNK]".into())
@@ -82,12 +83,14 @@ mod model_internal_tests {
         let mut tokenizer = Tokenizer::new(model);
         tokenizer.with_pre_tokenizer(Some(Whitespace));
         tokenizer
+            .add_special_tokens(&[tokenizers::AddedToken::from("<|begin_of_sentence|>", true)]);
+        tokenizer
     }
 
     #[test]
     fn prompt_builder_matches_placeholder_tokens() -> Result<()> {
         let tokenizer = build_test_tokenizer();
-        let loaded = load_config(Some(&asset_path("PaddleOCR-VL/config.json")))?;
+        let loaded = load_config(Some(&checkpoint_config_path()))?;
         let cfg = loaded.value;
         let grid = (1usize, 16usize, 16usize);
         let (tokens, mask) =
@@ -104,14 +107,21 @@ mod model_internal_tests {
     #[test]
     fn position_ids_cover_image_span() -> Result<()> {
         let tokenizer = build_test_tokenizer();
-        let loaded = load_config(Some(&asset_path("PaddleOCR-VL/config.json")))?;
+        let loaded = load_config(Some(&checkpoint_config_path()))?;
         let cfg = loaded.value;
-        let grid = (1usize, 16usize, 16usize);
-        let (tokens, mask) = build_prompt_tokens(&tokenizer, "User: <image> end.", &[grid], &cfg)?;
+        let grid = (1usize, 4usize, 6usize);
+        let (tokens, _) = build_prompt_tokens(
+            &tokenizer,
+            "<|begin_of_sentence|>System.\nUser: <image>OCR:\nAssistant:\n",
+            &[grid],
+            &cfg,
+        )?;
+        assert_eq!(tokens[0], 8); // chat CLS (not <s>)
+        assert_eq!(tokens.iter().filter(|&&id| id == 8).count(), 1);
         let seq_len = tokens.len();
         let ids =
             Tensor::from_vec(tokens.clone(), (1, seq_len), &Device::Cpu)?.to_dtype(DType::I64)?;
-        let mask_tensor = Tensor::from_vec(mask.clone(), (1, seq_len), &Device::Cpu)?;
+        let mask_tensor = Tensor::ones((1, seq_len), DType::U8, &Device::Cpu)?;
         let (position_ids, deltas) =
             compute_position_ids(&cfg, &ids, Some(&mask_tensor), &[vec![grid]])?;
         assert_eq!(position_ids.shape().dims(), [3, 1, seq_len]);
@@ -126,6 +136,34 @@ mod model_internal_tests {
             time_axis[first_image_index],
             time_axis[first_image_index + 1]
         );
+        let base = first_image_index as i64;
+        let height = position_ids.get(1)?.get(0)?.to_vec1::<i64>()?;
+        let width = position_ids.get(2)?.get(0)?.to_vec1::<i64>()?;
+        assert_eq!(
+            &height[first_image_index..first_image_index + 6],
+            &[base, base, base, base + 1, base + 1, base + 1]
+        );
+        assert_eq!(
+            &width[first_image_index..first_image_index + 6],
+            &[base, base + 1, base + 2, base, base + 1, base + 2]
+        );
+        assert_eq!(time_axis[first_image_index + 6], base + 3);
+        assert_eq!(deltas.to_vec2::<i64>()?, vec![vec![-3]]);
+        Ok(())
+    }
+
+    // PaddlePaddle/PaddleOCR-VL-1.8 at 104b2c073daf, without weights or Python code.
+    fn checkpoint_config_path() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v1_8/config.json")
+    }
+
+    #[test]
+    fn checkpoint_rotary_sections_repeat_for_each_half() -> Result<()> {
+        use deepseek_ocr_infer_paddleocr::transformer::ErnieRotaryEmbedding;
+        let cfg = load_config(Some(&checkpoint_config_path()))?.value;
+        assert_eq!(cfg.eos_token_id, Some(2));
+        let rotary = ErnieRotaryEmbedding::new(cfg.into())?;
+        assert_eq!(rotary.doubled_sections(), &[16, 24, 24, 16, 24, 24]);
         Ok(())
     }
 
@@ -159,7 +197,7 @@ mod model_internal_tests {
     fn tokenizer_fallback_supplies_eos_token() -> Result<()> {
         let tokenizer = build_test_tokenizer();
         assert_eq!(tokenizer.token_to_id("</s>"), Some(7));
-        let mut loaded = load_config(Some(&asset_path("PaddleOCR-VL/config.json")))?;
+        let mut loaded = load_config(Some(&checkpoint_config_path()))?;
         loaded.value.eos_token_id = None;
         let eos = resolve_eos_token_id(&loaded.value, &tokenizer);
         assert_eq!(eos, Some(7));

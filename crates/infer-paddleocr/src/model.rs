@@ -14,7 +14,7 @@ use crate::{
     config::{LoadedPaddleConfig, PaddleOcrVlConfig, load_config},
     snapshot::{self, AdapterScope, SnapshotLinearMap, SnapshotLoadPlan},
     transformer::ErnieDecoder,
-    vision::{SiglipPreprocessConfig, SiglipProjector, SiglipVisionModel, preprocess_image},
+    vision::{SiglipPreprocessConfig, SiglipProjector, SiglipVisionModel, preprocess_task_image},
 };
 use deepseek_ocr_core::{
     inference::{
@@ -27,6 +27,7 @@ use deepseek_ocr_core::{
 
 pub const DEFAULT_WEIGHTS_PATH: &str = "PaddleOCR-VL/model.safetensors";
 const FALLBACK_EOS_TOKEN: &str = "</s>";
+const CHAT_CLS: &str = "<|begin_of_sentence|>";
 
 pub struct PaddleOcrModel {
     config: Arc<PaddleOcrVlConfig>,
@@ -35,6 +36,7 @@ pub struct PaddleOcrModel {
     dtype: DType,
     weights_path: PathBuf,
     vision: SiglipVisionModel,
+    preprocess: SiglipPreprocessConfig,
     projector: SiglipProjector,
     decoder: ErnieDecoder,
 }
@@ -86,13 +88,18 @@ impl PaddleOcrModel {
         } = args;
         let LoadedPaddleConfig { value, path } = load_config(args.config_path)?;
         let config = Arc::new(value);
+        let preprocess = SiglipPreprocessConfig::load(&path, &config.vision_config)?;
         let resolved_weights = weights_path
             .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_WEIGHTS_PATH));
-        let vb = unsafe {
-            VarBuilder::from_mmaped_safetensors(&[resolved_weights.as_path()], *dtype, device)
+            .unwrap_or_else(|| path.with_file_name("model.safetensors"));
+        let vb = if device.is_cpu() {
+            crate::cpu_weights::var_builder(&resolved_weights, *dtype)
+        } else {
+            unsafe {
+                VarBuilder::from_mmaped_safetensors(&[resolved_weights.as_path()], *dtype, device)
+            }
         }
-        .with_context(|| format!("failed to mmap weights at {}", resolved_weights.display()))?;
+        .with_context(|| format!("failed to open weights at {}", resolved_weights.display()))?;
         let (mut snapshot_hits, snapshot_label) =
             load_snapshot_hits(config.as_ref(), device, *snapshot_path)
                 .context("failed to prepare snapshot hits")?;
@@ -127,6 +134,7 @@ impl PaddleOcrModel {
             dtype: *dtype,
             weights_path: resolved_weights,
             vision,
+            preprocess,
             projector,
             decoder,
         })
@@ -152,16 +160,20 @@ impl PaddleOcrModel {
         &self.decoder
     }
 
-    #[allow(dead_code)]
     fn encode_image(
         &self,
         image: &DynamicImage,
         vision_settings: VisionSettings,
+        spotting: bool,
     ) -> Result<ProjectedImage> {
-        let prep_cfg = SiglipPreprocessConfig::from_vision_config(&self.config.vision_config)
-            .with_max_image_size(vision_settings.image_size);
-        let patches = preprocess_image(image, &self.device, &prep_cfg)
-            .context("failed to preprocess image for SigLIP")?;
+        let patches = preprocess_task_image(
+            image,
+            &self.device,
+            &self.preprocess,
+            spotting,
+            vision_settings.image_size,
+        )
+        .context("failed to preprocess image for SigLIP")?;
         let vision_hidden = self
             .vision
             .forward(&patches, self.config.use_3d_rope, true, &self.device)
@@ -193,12 +205,13 @@ impl PaddleOcrModel {
         &self,
         images: &[DynamicImage],
         vision_settings: VisionSettings,
+        spotting: bool,
     ) -> Result<Vec<ProjectedImage>> {
         images
             .iter()
             .enumerate()
             .map(|(idx, image)| {
-                self.encode_image(image, vision_settings)
+                self.encode_image(image, vision_settings, spotting)
                     .with_context(|| format!("failed to encode image {idx}"))
             })
             .collect()
@@ -318,7 +331,15 @@ impl OcrEngine for PaddleOcrModel {
             "PaddleOCR decoder currently requires use_cache=true"
         );
         let eos_token_id = resolve_eos_token_id(self.config(), tokenizer);
-        let encoded_images = self.encode_images(images, vision)?;
+        let chat_v18 = prompt.starts_with(CHAT_CLS);
+        let spotting = chat_v18
+            && prompt
+                .trim_end()
+                .strip_suffix("Assistant:")
+                .unwrap_or(prompt)
+                .trim_end()
+                .ends_with("<image>Spotting:");
+        let encoded_images = self.encode_images(images, vision, spotting)?;
         let prepared = self.prepare_prompt(tokenizer, prompt, &encoded_images)?;
         if params.max_new_tokens == 0 {
             return Ok(DecodeOutcome {
@@ -339,7 +360,7 @@ impl OcrEngine for PaddleOcrModel {
 
         let mut cache = self.decoder.new_cache();
         let mut guard = self.decoder.prompt_guard(&mut cache);
-        let prefill = self.decoder.forward(
+        let prefill = self.decoder.forward_last_logits(
             None,
             Some(&embeddings),
             Some(&attention_mask),
@@ -348,32 +369,16 @@ impl OcrEngine for PaddleOcrModel {
             params.use_cache,
         )?;
         let prompt_len = context_tokens.len();
-        let logits = prefill.logits.get(0)?.get(prompt_len.saturating_sub(1))?;
+        let logits = prefill.logits.get(0)?.get(0)?;
 
         let mut rng = init_rng(params.seed);
         let mut generated = Vec::with_capacity(params.max_new_tokens);
         let mut current = select_token_id(&logits, params, &context_tokens, &mut rng)?;
-        if let Some(eos) = eos_token_id
-            && current == eos
-        {
-            return Ok(DecodeOutcome {
-                text: String::new(),
-                prompt_tokens: prompt_len,
-                response_tokens: 0,
-                generated_tokens: Vec::new(),
-            });
-        }
-
-        while generated.len() < params.max_new_tokens {
+        while generated.len() < params.max_new_tokens && Some(current) != eos_token_id {
             context_tokens.push(current);
             generated.push(current);
             if let Some(callback) = stream {
                 callback(generated.len(), &generated);
-            }
-            if let Some(eos) = eos_token_id
-                && current == eos
-            {
-                break;
             }
             if generated.len() >= params.max_new_tokens {
                 break;
@@ -402,9 +407,9 @@ impl OcrEngine for PaddleOcrModel {
                     .iter()
                     .filter_map(|&id| u32::try_from(id).ok())
                     .collect::<Vec<_>>(),
-                true,
+                !chat_v18,
             )
-            .unwrap_or_default();
+            .map_err(|err| anyhow!("failed to decode PaddleOCR output: {err}"))?;
         let text = normalize_text(&decoded);
         Ok(DecodeOutcome {
             text,
@@ -459,7 +464,10 @@ pub fn build_prompt_tokens(
 
     let mut tokens = Vec::new();
     let mut mask = Vec::new();
-    if let Some(bos) = cfg.bos_token_id {
+    // The chat template starts with cls_token, not the tokenizer's <s> token.
+    if !prompt.starts_with(CHAT_CLS)
+        && let Some(bos) = cfg.bos_token_id
+    {
         tokens.push(bos);
         mask.push(0);
     }
@@ -479,10 +487,8 @@ pub fn build_prompt_tokens(
             mask.push(0);
             tokens.extend(std::iter::repeat_n(image_token_id, placeholders));
             mask.extend(std::iter::repeat_n(1u8, placeholders));
-            if let Some(end_id) = vision_end_id {
-                tokens.push(end_id);
-                mask.push(0);
-            }
+            tokens.push(vision_end_id.context("tokenizer missing <|IMAGE_END|>")?);
+            mask.push(0);
         }
     }
 
@@ -731,7 +737,8 @@ fn build_mrope_positions_for_row(
                     &mut axis_h,
                     &mut axis_w,
                 )?;
-                next_scalar += block as i64;
+                // Text resumes after the largest spatial position, not the flattened length.
+                next_scalar += (grid.1.max(grid.2) / merge) as i64;
                 st = ed + block;
             }
             None => {
@@ -742,7 +749,6 @@ fn build_mrope_positions_for_row(
                     next_scalar,
                     active_ids.len() - st,
                 );
-                next_scalar = active_ids.len() as i64;
                 st = active_ids.len();
             }
         }

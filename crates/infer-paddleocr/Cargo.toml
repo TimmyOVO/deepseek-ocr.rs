@@ -16,6 +16,8 @@ tracing = { workspace = true }
 tokenizers = { workspace = true }
 memmap2 = "0.9"
 safetensors = "0.4"
+# Match Candle's TensorView for native dtype decoding (including integer promotion).
+candle-safetensors = { package = "safetensors", version = "0.7" }
 rand = { version = "0.8", features = ["std"] }
 candle-flash-attn = { version = "0.9", default-features = false, optional = true }
 deepseek-ocr-dsq-runtime = { path = "../dsq-runtime" }
@@ -25,7 +27,7 @@ deepseek-ocr-dsq-models = { path = "../dsq-models" }
 default = []
 memlog = ["deepseek-ocr-core/memlog"]
 flash-attn = ["candle-flash-attn"]
-metal = []
+metal = ["deepseek-ocr-core/metal"]
 accelerate = []
 cuda = []
 mkl = []
